@@ -40,6 +40,7 @@ impl super::Overlay {
             bold: self.bold,
             italic: self.italic,
             number: false,
+            water: false,
             select_all: false,
             hint: None,
             wrap: self.text_wrap_at(x as f32),
@@ -84,6 +85,7 @@ impl super::Overlay {
             bold,
             italic,
             number: false,
+            water: false,
             select_all: false,
             hint: None,
             // 重编辑按**当前选区**重算折行宽（issue #221）：改完选区想重排，双击进来重新提交即可；
@@ -110,6 +112,11 @@ impl super::Overlay {
         // EDT-12：改徽标内容（编号 / 对勾 / 叉号）走单独分支，空 / 非法则保持原样
         if edit.number {
             self.finish_number_edit(edit);
+            return;
+        }
+        // EDT-23：水印文字写回 `WaterContent::Text`，空内容 = 删除该水印
+        if edit.water {
+            self.finish_water_text(edit);
             return;
         }
         if edit.chars.is_empty() {
@@ -273,6 +280,11 @@ impl super::Overlay {
     /// 局部重绘必然残留；文本输入是低频按键事件，选区级重绘成本可接受）。
     /// 轻提示（issue #220）只活到下一次按键，所以先把它收掉。
     pub(super) fn repaint_text_edit(&mut self) {
+        // 水印输入态：文字在框内**居中**排版，每改一个字都要重算左上角——
+        // 否则新建（内容为空）从框中心开始往右长，左边一片空白（用户反馈）。
+        if self.text_edit.as_ref().is_some_and(|e| e.water) {
+            self.sync_water_edit_frame();
+        }
         self.drop_text_hint();
         self.repaint_whole_selection();
     }

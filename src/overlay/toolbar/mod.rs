@@ -5,6 +5,7 @@
 pub(crate) mod badgemenu;
 pub(crate) mod colorpanel;
 mod draw;
+mod draw_water;
 pub(crate) mod fontlist;
 mod label;
 mod layout;
@@ -44,6 +45,28 @@ const SEP_BASE: f32 = 9.0;
 const PAD_BASE: f32 = 5.0;
 /// 序号格子右下角下拉三角的边长（EDT-20）：格子不因此加宽。
 const BADGE_CORNER_BASE: f32 = 9.0;
+/// 水印第二行文字按钮宽度（文字 / 图片 / 单个 / 平铺 / 换图）。
+/// 38 基准像素：英文「Image」「Single」与日文「タイル」都放得下（量宽上限见 ADR 0051）。
+const WATER_BTN_W_BASE: f32 = 38.0;
+/// 水印滑杆的轨道宽：两条并排只占一小截，剩下的横向空间留白（用户反馈早先 150 太长）。
+/// 75 基准像素下透明度约 1.3%/px、间距约 0.027/px，精确值看右侧数值格。
+const WATER_TRACK_W_BASE: f32 = 75.0;
+/// 透明度与间距两条滑杆之间的额外间隙（再加一个普通元素间距）。
+pub(super) const WATER_SLIDER_GAP_BASE: f32 = 6.0;
+
+/// 第二行内容（EDT-4 文本行 / EDT-23 水印行）。
+/// 两行不同时存在：水印工具选中时第二行给水印控件，文本工具时给字体控件。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SecondRow {
+    /// 不出第二行。
+    #[default]
+    None,
+    /// 文本行：字体族 / 粗体 / 斜体 / 字号（EDT-4）。
+    Text,
+    /// 水印行：文字 / 图片、单个 / 平铺、透明度与间距滑杆、换图。
+    /// 携带 `tiled`：单个水印没有间距滑杆，第二行宽度因此不同——`bar_stale` 靠它判断要不要重建布局。
+    Water { tiled: bool },
+}
 
 /// 工具栏当前状态（决定高亮与可用性）。
 #[derive(Clone, PartialEq)]
@@ -82,6 +105,16 @@ pub struct State {
     pub badge_mark: crate::editor::BadgeMark,
     /// 徽标形态下拉是否展开。
     pub badge_open: bool,
+    /// 第二行显示什么（EDT-4 文本行 / EDT-23 水印行）。
+    pub second: SecondRow,
+    /// 水印当前类型（第二行高亮）。
+    pub water_kind: crate::editor::WaterKind,
+    /// 水印是否平铺（第二行高亮）。
+    pub water_tile: bool,
+    /// 水印透明度（第二行滑杆）。
+    pub water_alpha: f32,
+    /// 水印间距（第二行滑杆，仅平铺时有）。
+    pub water_gap: f32,
 }
 
 /// 工具栏动作。
@@ -124,6 +157,16 @@ pub enum Action {
     FontLarger,
     /// EDT-4：字号数值格（仅展示，不响应点击）。
     FontSize,
+    /// EDT-23：第二行切换水印内容类型（文字 / 图片）。
+    WaterKind(crate::editor::WaterKind),
+    /// EDT-23：第二行切换单个 / 平铺。
+    WaterTile(bool),
+    /// EDT-23：第二行「换图…」（选中水印对象时同时给它换图）。
+    WaterPickImage,
+    /// EDT-23：水印透明度滑杆（按下并拖动即调，松手一步撤销）。
+    WaterAlpha,
+    /// EDT-23：水印间距滑杆（仅平铺时出现）。
+    WaterGap,
 }
 
 /// 工具栏布局：整体矩形（含第二行）+ 各元素命中区。
@@ -135,6 +178,8 @@ pub struct Toolbar {
     pub first: SelRect,
     /// 第二行矩形（仅文本工具 / 选中文本对象时存在）。
     pub second: Option<SelRect>,
+    /// 第二行内容（EDT-4 文本行 / EDT-23 水印行）：不为 `None` 时 `second` 必有值。
+    pub row2: SecondRow,
     /// 界面缩放：绘制时的圆角、内缩、分隔线与字号按它缩放（CAP-5）。
     pub ui: Ui,
     /// 元素间距（分隔线定位用）。
@@ -143,6 +188,10 @@ pub struct Toolbar {
     pub(crate) hits: Vec<(SelRect, Action)>,
     /// 组分隔线的 x（屏幕坐标）：每组首元素的位置，首个实际绘制的组不画（EDT-16）。
     pub(crate) dividers: Vec<i32>,
+    /// 水印滑杆的标签宽（`[透明度, 间距]`）与数值宽：布局时量一次，
+    /// 绘制与拖动重绘区域都读它，**不再每帧 measure**。非水印行全为 0。
+    pub(crate) water_label_w: [i32; 2],
+    pub(crate) water_value_w: i32,
 }
 
 impl Toolbar {
@@ -159,6 +208,25 @@ impl Toolbar {
         }
         Some(*action)
     }
+
+    /// 一条水印滑杆的整个绘制区域（轨道 + 左侧标签 + 右侧数值）：拖动时只重绘这一块。
+    /// 标签 / 数值宽度按当前语言量宽（与布局同一套算式），两处不会错位。
+    pub(crate) fn water_slider_rect(&self, action: Action) -> Option<SelRect> {
+        let (track, _) = self.hits.iter().find(|(_, a)| *a == action)?;
+        let label = match action {
+            Action::WaterAlpha => self.water_label_w[0],
+            Action::WaterGap => self.water_label_w[1],
+            _ => return None,
+        };
+        let gap = self.ui.px(GAP_BASE);
+        let value = self.water_value_w;
+        Some(SelRect {
+            x: track.x - gap - label,
+            y: track.y,
+            w: label + gap + track.w + gap + value,
+            h: track.h,
+        })
+    }
 }
 
 /// 序号格子右下角的下拉三角命中区（EDT-20）：`hit` 与绘制共用这份几何。
@@ -173,6 +241,39 @@ pub(crate) fn badge_corner(r: SelRect, ui: Ui) -> SelRect {
 }
 
 pub(crate) use layout::{Shown, layout_ex};
+
+/// 水印滑杆的标签宽：按**当前语言的实际量宽**算（用户反馈固定 52 太占地方，
+/// 「间距」比「透明度」窄 13px 却白留着）。右边额外 2px 是贴轨道的呼吸位。
+pub(super) fn slider_label_w(ui: Ui, text: &str) -> i32 {
+    let spec = crate::render::text::FontSpec::new(ui.f(label::LABEL_SIZE_BASE));
+    crate::render::text::measure(text, &spec).0.ceil() as i32 + ui.px(2.0)
+}
+
+/// 水印滑杆的数值宽：按两条滑杆可能出现的**最宽取值**（`100%` / `3.00`）量，
+/// 拖动时数值位数变化不会让后面的元素左右跳。
+pub(super) fn slider_value_w(ui: Ui) -> i32 {
+    let spec = crate::render::text::FontSpec::new(ui.f(label::LABEL_SIZE_BASE));
+    let w = |s: &str| crate::render::text::measure(s, &spec).0;
+    (w("100%").max(w("3.00")).ceil() as i32) + ui.px(2.0)
+}
+
+/// 工具 → 图标（`draw` 与工具栏页共用一份映射）。
+pub(super) fn tool_icon(tool: Tool) -> crate::render::icon::Icon {
+    use crate::render::icon::Icon;
+    match tool {
+        Tool::Rect => Icon::Rect,
+        Tool::Arrow => Icon::Arrow,
+        Tool::Text => Icon::Text,
+        Tool::Highlight => Icon::Highlight,
+        Tool::Blur => Icon::Blur,
+        Tool::Glow => Icon::Glow,
+        Tool::Number => Icon::Number,
+        Tool::Line => Icon::Line,
+        Tool::Ellipse => Icon::Ellipse,
+        Tool::Freehand => Icon::Freehand,
+        Tool::Watermark => Icon::Watermark,
+    }
+}
 
 /// 把工具栏绘制到覆盖层像素图（委托给 draw 子模块）。
 pub fn draw(pixmap: &mut Pixmap, bar: &Toolbar, state: &State, palette: &Palette) {
@@ -199,7 +300,8 @@ mod tests {
     fn shown<'a>(vis: &'a ToolbarConfig, text_row: bool) -> Shown<'a> {
         Shown {
             vis,
-            text_row,
+            // 测试只区分「有 / 无第二行」：有第二行就按文本行算
+            second: if text_row { SecondRow::Text } else { SecondRow::None },
             show_output: true,
             show_move: true,
         }
@@ -406,28 +508,28 @@ mod tests {
         }
         // 元素顺序与数量（EDT-7 工具栏结构 + ADR 0036 移动按钮 + EDT-4 第二行）
         let actions: Vec<Action> = bar.hits.iter().map(|(_, a)| *a).collect();
-        assert_eq!(actions.len(), 29);
+        assert_eq!(actions.len(), 30);
         // ADR 0036：「移动」排在工具组首位，框选完成后高亮的就是它
         assert_eq!(actions[0], Action::Move);
-        assert_eq!(actions[1..11], Tool::ALL.map(Action::Tool));
+        assert_eq!(actions[1..12], Tool::ALL.map(Action::Tool));
         // 色块：3 个（EDT-19：2 个纯色 + 1 个渐变），前两个可双击改色、第三个双击换套
-        assert_eq!(actions[11..14], [0, 1, 2].map(Action::Color));
-        assert_eq!(actions[14], Action::ToggleFill);
+        assert_eq!(actions[12..15], [0, 1, 2].map(Action::Color));
+        assert_eq!(actions[15], Action::ToggleFill);
         // EDT-18：线型紧跟在填充之后，且占**两个按钮宽**（单格 26px 画虚线只剩一两个周期）
-        assert_eq!(actions[15], Action::LineMenu);
-        let line = &bar.hits[15].0;
+        assert_eq!(actions[16], Action::LineMenu);
+        let line = &bar.hits[16].0;
         assert_eq!(line.w, base().px(BTN_BASE) * 2, "线型格子应占两格宽：{line:?}");
         assert_eq!(line.h, base().px(BTN_BASE), "高度仍与其它按钮一致");
-        assert_eq!(actions[16], Action::Undo);
-        assert_eq!(actions[17], Action::Redo);
-        assert_eq!(actions[18], Action::Pin);
-        assert_eq!(actions[19], Action::Longshot);
-        assert_eq!(actions[20], Action::Copy);
-        assert_eq!(actions[21], Action::Save);
+        assert_eq!(actions[17], Action::Undo);
+        assert_eq!(actions[18], Action::Redo);
+        assert_eq!(actions[19], Action::Pin);
+        assert_eq!(actions[20], Action::Longshot);
+        assert_eq!(actions[21], Action::Copy);
+        assert_eq!(actions[22], Action::Save);
         // OUT-2 / ADR 0041：文件组末尾新增快速保存
-        assert_eq!(actions[22], Action::QuickSave);
+        assert_eq!(actions[23], Action::QuickSave);
         assert_eq!(
-            actions[23..],
+            actions[24..],
             [
                 Action::FontPick,
                 Action::ToggleBold,
@@ -445,7 +547,7 @@ mod tests {
         let bar = layout(sel(100, 100, 400, 300), 2560, 1440, &all(), false, base());
         assert!(bar.second.is_none());
         assert_eq!(bar.rect.h, base().px(H_BASE));
-        assert_eq!(bar.hits.len(), 23);
+        assert_eq!(bar.hits.len(), 24);
     }
 
     /// 隐藏的元素不再有命中区，工具栏宽度随之变窄（R1/R2）。
@@ -537,7 +639,7 @@ mod tests {
         let full = layout_ex(s, 2560, 1440, &shown(&vis, false), base()).expect("应有工具栏");
         let editing = Shown {
             vis: &vis,
-            text_row: false,
+            second: SecondRow::None,
             show_output: false,
             show_move: false,
         };
@@ -568,8 +670,89 @@ mod tests {
         }
     }
 
-    /// 人工核对用：`cargo test toolbar_visual_dump -- --ignored --nocapture` 落一张工具栏 PNG，
-    /// 确认渐变色块是彩色色带（不是灰的），且三个色块都在。
+    /// EDT-23：水印行的两条滑杆直接铺在第二行（用户反馈：点数值再展开一层是多藏了一次）。
+    /// 平铺才有间距滑杆，且第二行不得比第一行宽——宽了会在窄屏上右侧被裁掉。
+    #[test]
+    fn water_row_lays_out_inline_sliders() {
+        let ui = base();
+        let s = sel(100, 100, 400, 300);
+        let all = all();
+        let mut shown = Shown {
+            vis: &all,
+            second: SecondRow::Water { tiled: true },
+            show_output: true,
+            show_move: true,
+        };
+        let tiled = layout_ex(s, 1920, 1080, &shown, ui).expect("应有工具栏");
+        assert!(
+            tiled.hits.iter().any(|(_, a)| *a == Action::WaterAlpha),
+            "透明度滑杆应有命中区"
+        );
+        assert!(
+            tiled.hits.iter().any(|(_, a)| *a == Action::WaterGap),
+            "平铺时应有间距滑杆"
+        );
+        shown.second = SecondRow::Water { tiled: false };
+        let single = layout_ex(s, 1920, 1080, &shown, ui).expect("应有工具栏");
+        assert!(
+            !single.hits.iter().any(|(_, a)| *a == Action::WaterGap),
+            "单个水印没有间距滑杆"
+        );
+        assert!(single.hits.iter().any(|(_, a)| *a == Action::WaterAlpha));
+        // 两条轨道不重叠，且都在第二行里（高度与其它按钮一致）
+        let tracks: Vec<SelRect> = tiled
+            .hits
+            .iter()
+            .filter(|(_, a)| matches!(a, Action::WaterAlpha | Action::WaterGap))
+            .map(|(r, _)| *r)
+            .collect();
+        assert_eq!(tracks.len(), 2, "平铺应有两条轨道：{tracks:?}");
+        assert!(tracks[0].x + tracks[0].w < tracks[1].x, "两条轨道重叠：{tracks:?}");
+        let second = tiled.second.expect("第二行");
+        assert!(
+            tracks
+                .iter()
+                .all(|t| t.y >= second.y && t.y + t.h <= second.y + second.h)
+        );
+        // 第二行比第一行窄：工具栏总宽仍由第一行决定（窄屏适配不变）
+        assert!(
+            second.w <= tiled.first.w,
+            "第二行不应比第一行宽：{} > {}",
+            second.w,
+            tiled.first.w
+        );
+        assert_eq!(tiled.rect.w, tiled.first.w, "工具栏宽度应由第一行决定");
+    }
+
+    /// 拖动滑杆时的重绘区域要同时盖住标签 / 轨道 / 数值（少算一边会留下残影）。
+    #[test]
+    fn slider_rect_covers_label_and_value() {
+        let ui = base();
+        let all = all();
+        let shown = Shown {
+            vis: &all,
+            second: SecondRow::Water { tiled: true },
+            show_output: true,
+            show_move: true,
+        };
+        let bar = layout_ex(sel(100, 100, 400, 300), 1920, 1080, &shown, ui).expect("应有工具栏");
+        let track = bar
+            .hits
+            .iter()
+            .find(|(_, a)| *a == Action::WaterAlpha)
+            .map(|(r, _)| *r)
+            .expect("透明度轨道");
+        let full = bar.water_slider_rect(Action::WaterAlpha).expect("滑杆区域");
+        assert!(full.x < track.x, "应包住左侧标签：{full:?} / {track:?}");
+        assert!(
+            full.x + full.w > track.x + track.w,
+            "应包住右侧数值：{full:?} / {track:?}"
+        );
+        assert_eq!((full.y, full.h), (track.y, track.h));
+    }
+
+    /// 人工核对用：`cargo test toolbar_visual_dump -- --ignored --nocapture` 落两张工具栏 PNG，
+    /// 一张第一行（确认渐变色块是彩色色带），一张水印行（确认两条滑杆的标签 / 轨道 / 数值都在）。
     #[test]
     #[ignore]
     fn toolbar_visual_dump() {
@@ -596,11 +779,38 @@ mod tests {
             hover: None,
             badge_mark: crate::editor::BadgeMark::Num,
             badge_open: false,
+            second: crate::overlay::toolbar::SecondRow::None,
+            water_kind: crate::editor::WaterKind::Text,
+            water_tile: false,
+            water_alpha: crate::editor::DEFAULT_ALPHA,
+            water_gap: crate::editor::water::TILE_GAP,
         };
         let mut pm = Pixmap::new(800, 400).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(30, 30, 30, 255));
         draw(&mut pm, &bar, &state, crate::theme::palette(crate::theme::Theme::Dark));
         let path = std::env::temp_dir().join("airsnip-toolbar.png");
+        std::fs::write(&path, pm.encode_png().expect("png")).expect("写入 dump");
+        eprintln!("已输出 {path:?}");
+
+        // EDT-23：水印行（平铺 → 两条滑杆都在）
+        let all = all();
+        let shown = Shown {
+            vis: &all,
+            second: crate::overlay::toolbar::SecondRow::Water { tiled: true },
+            show_output: true,
+            show_move: true,
+        };
+        let bar = layout_ex(sel(10, 10, 600, 300), 800, 400, &shown, ui).expect("应有工具栏");
+        let mut state = state;
+        state.tool = Some(Tool::Watermark);
+        state.second = crate::overlay::toolbar::SecondRow::Water { tiled: true };
+        state.water_tile = true;
+        state.water_alpha = 0.4;
+        state.water_gap = 1.25;
+        let mut pm = Pixmap::new(800, 400).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(30, 30, 30, 255));
+        draw(&mut pm, &bar, &state, crate::theme::palette(crate::theme::Theme::Dark));
+        let path = std::env::temp_dir().join("airsnip-toolbar-water.png");
         std::fs::write(&path, pm.encode_png().expect("png")).expect("写入 dump");
         eprintln!("已输出 {path:?}");
     }

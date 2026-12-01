@@ -86,6 +86,8 @@ fn action_label(action: Action) -> Option<O> {
         Action::Tool(Tool::Line) => Some(O::TipToolLine),
         Action::Tool(Tool::Ellipse) => Some(O::TipToolEllipse),
         Action::Tool(Tool::Freehand) => Some(O::TipToolFreehand),
+        // EDT-23：水印（文字 / 图片、单个 / 平铺、可旋转）
+        Action::Tool(Tool::Watermark) => Some(O::TipToolWatermark),
         // ADR 0036：移动态（指针）——拖选区内空白平移选区，拖对象移动该对象
         Action::Move => Some(O::TipToolMove),
         Action::ToggleFill => Some(O::TipFill),
@@ -97,6 +99,9 @@ fn action_label(action: Action) -> Option<O> {
         Action::Copy => Some(O::TipCopy),
         Action::Save => Some(O::TipSave),
         Action::QuickSave => Some(O::TipQuickSave),
+        // EDT-23：水印第二行的两条滑杆（拖动即调，松手一步撤销）
+        Action::WaterAlpha => Some(O::TipWaterAlpha),
+        Action::WaterGap => Some(O::TipWaterGap),
         _ => None,
     }
 }
@@ -261,6 +266,8 @@ impl Overlay {
             Action::Tool(Tool::Line) => self.tool_keys.line,
             Action::Tool(Tool::Ellipse) => self.tool_keys.ellipse,
             Action::Tool(Tool::Freehand) => self.tool_keys.freehand,
+            // EDT-23：水印用字母 W（数字键已用完）
+            Action::Tool(Tool::Watermark) => self.tool_keys.watermark,
             Action::Longshot => self.longshot_key,
             Action::Pin => self.pin_key,
             // 硬编码快捷键：与 `wndproc` 的按键分支保持一致
@@ -291,8 +298,13 @@ impl Overlay {
     }
 
     /// 是否正在拖拽 / 绘制（此期间不提示）。
+    /// 水印滑杆也算：拖着轨道超过 400ms 会冒出一个提示气泡，遮住正在调的数值。
     fn dragging(&self) -> bool {
-        self.drag.is_some() || self.draft.is_some() || self.obj_drag.is_some() || self.ctrl_drag.is_some()
+        self.drag.is_some()
+            || self.draft.is_some()
+            || self.obj_drag.is_some()
+            || self.ctrl_drag.is_some()
+            || self.water_drag.is_some()
     }
 
     /// 重绘提示相关区域：悬停按钮（底色变化）与旧气泡矩形。
@@ -343,7 +355,7 @@ mod tests {
             vh,
             &super::super::Shown {
                 vis: &vis,
-                text_row: false,
+                second: super::super::SecondRow::None,
                 show_output: true,
                 show_move: true,
             },

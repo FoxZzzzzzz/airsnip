@@ -39,7 +39,7 @@ impl App {
             1 << 20,
             &crate::overlay::toolbar::Shown {
                 vis: &self.config.toolbar,
-                text_row: true,
+                second: crate::overlay::toolbar::SecondRow::Text,
                 show_output: false,
                 // 贴图编辑模式选区锁定：没有「移动」按钮
                 show_move: false,

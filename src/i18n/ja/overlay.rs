@@ -15,6 +15,7 @@ pub(in crate::i18n) fn overlay(k: crate::i18n::OverlayKey) -> &'static str {
         TipToolLine => "直線ツール",
         TipToolEllipse => "楕円ツール",
         TipToolFreehand => "フリーハンド",
+        TipToolWatermark => "透かし",
 
         TipBadgeMenu => "バッジの種類",
         TipFill => "塗りつぶし",
@@ -26,6 +27,10 @@ pub(in crate::i18n) fn overlay(k: crate::i18n::OverlayKey) -> &'static str {
         TipCopy => "コピー",
         TipSave => "名前を付けて保存",
         TipQuickSave => "クイック保存",
+        TipWaterAlpha => "透明度 · ドラッグで調整",
+        TipWaterGap => "間隔 · ドラッグで調整",
+        WaterAlpha => "透明度",
+        WaterGap => "間隔",
         TipColorSwatch => "#{hex} · ダブルクリックで色を変更",
         TipGradientSwatch => "#{from} → #{to} · ダブルクリックで切り替え",
         TipRadius => "角丸 · ドラッグで調整",
@@ -40,6 +45,12 @@ pub(in crate::i18n) fn overlay(k: crate::i18n::OverlayKey) -> &'static str {
         TextCopyFailed => "コピーに失敗しました",
         TextPasteEmpty => "クリップボードに文字がありません",
         TextPasteTruncated => "貼り付けました（{n} 文字に切り詰め）",
+
+        WaterText => "文字",
+        WaterImage => "画像",
+        WaterSingle => "単体",
+        WaterTile => "タイル",
+        WaterPickImage => "変更",
 
         OutputPinAllocFailed => "ピン留め用のメモリを確保できません。一部のピンを閉じて再試行してください。",
         OutputPinLockFailed => "ピン留め画像のロックに失敗しました。",

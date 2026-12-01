@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! 绘制草稿（EDT-1/2/3）：在选区内拖拽时的临时对象与提交。
-//! 文本工具不产生草稿（走输入状态机，见 `textinput`）。
+//! 文本工具不产生草稿（走输入状态机，见 `textinput`）。水印的草稿逻辑在同层的 `draft_water`。
 
 use crate::editor::{Badge, Kind, Object, Point, Tool};
 use crate::render;
@@ -91,6 +91,22 @@ impl super::super::Overlay {
             Tool::Freehand => Kind::Freehand {
                 pts: std::sync::Arc::new(vec![p]),
             },
+            // EDT-23 水印：内容取自运行时记忆；图片模式没图就不落对象（先让用户选图）
+            Tool::Watermark => {
+                let Some(content) = self.water_content() else {
+                    return;
+                };
+                // 平铺的框 = 整个选区（不跟鼠标走），单个从按下点拖起
+                super::draft_water::start(
+                    content,
+                    self.water.alpha,
+                    self.water.tile,
+                    self.water.tune,
+                    self.water.gap,
+                    p,
+                    self.selection,
+                )
+            }
         };
         self.doc.begin();
         self.draft = Some(Object {
@@ -99,10 +115,13 @@ impl super::super::Overlay {
         });
         // 按下即需立即重绘的情形：
         // 聚光灯——进入暗化态（选区其余区域变暗、本区域亮）；
-        // 序号标记——徽标应随按下立刻出现，不等鼠标移动。
-        if matches!(tool, Tool::Glow | Tool::Number)
-            && let Some(sel) = self.selection
-        {
+        // 序号标记——徽标应随按下立刻出现，不等鼠标移动；
+        // 平铺**图片**水印——框已定为整个选区，按下就该看到铺满的效果（不等鼠标动）。
+        // 平铺**文字**水印**不在此列**：松手后马上进文字输入，按下先画一遍旧内容只会让用户
+        // 看到「先一屏水印、再冒出一个输入框」两次刷新（整屏重绘 2560×1440 约 20ms，很显眼）。
+        let instant = matches!(tool, Tool::Glow | Tool::Number)
+            || (tool == Tool::Watermark && self.water.tile && self.water.kind == crate::editor::WaterKind::Image);
+        if instant && let Some(sel) = self.selection {
             self.repaint(sel);
         }
     }
@@ -189,6 +208,11 @@ impl super::super::Overlay {
                     },
                     // 手绘已在上面的原地追加分支处理；文本不经草稿拖拽（Text 工具走输入状态机）
                     Kind::Freehand { .. } | Kind::Text { .. } => return,
+                    // EDT-23 水印：更新对角点（图片保比例见 `draft_water`）
+                    Kind::Watermark { .. } => match super::draft_water::update(&draft.kind, end) {
+                        Some(kind) => kind,
+                        None => return,
+                    },
                 };
             }
         }
@@ -230,9 +254,14 @@ impl super::super::Overlay {
 
     /// 放开：过短视为误触丢弃；保存并选中，入撤销栈。
     pub(super) fn commit_draft(&mut self) {
-        let Some(draft) = self.draft.take() else {
+        let Some(mut draft) = self.draft.take() else {
             return;
         };
+        // EDT-23 水印：只点一下不拖时给一个默认尺寸的框（ADR 0051），而不是当误触丢弃。
+        // 「点一下就有」对水印特别重要——用户接下来还要打字 / 选图。
+        super::draft_water::expand_point(&mut draft, self.selection);
+        // 提交后是否需要立刻进文字输入（文字水印总是进：预填上次内容并全选）
+        let wants_text = super::draft_water::wants_text_input(&draft);
         // 先取几何（对象非 Copy，push 会移动），再决定是否保留
         let draft_bounds = render::bounds_to_clip(&draft.bounds());
         let kept = !is_degenerate(&draft);
@@ -246,6 +275,12 @@ impl super::super::Overlay {
             }
         }
         self.doc.commit(kept);
+        // EDT-23：文字水印拖完框就直接进输入态（IME / 粘贴照旧可用），Enter 确认。
+        // `begin_water_text` 自己会重绘整个选区（输入框 + 刚提交的水印）。
+        let full_painted = kept && wants_text;
+        if full_painted && let Some(i) = self.selected {
+            self.begin_water_text(i, true);
+        }
         let c = draft_bounds;
         let mut region = SelRect {
             x: c.0,
@@ -257,7 +292,19 @@ impl super::super::Overlay {
             // 撤销/重做按钮的可用性随之变化
             region = union_rect(Some(region), Some(expand_rect(bar.rect, 2))).unwrap_or(region);
         }
-        self.repaint(expand_rect(region, 2));
+        if full_painted {
+            // 已经整屏重绘过了，再画一遍只会让用户看到「水印→输入框」的两次刷新
+            // （平铺铺满选区时每次都是一整屏）。只补工具栏与对象自身（框可能贴到选区边界）。
+            if let Some(bar) = self.bar.as_ref() {
+                let r = expand_rect(bar.rect, 2);
+                self.repaint(r);
+            }
+            if let Some(d) = self.selected_clip() {
+                self.repaint(expand_rect(d, 8));
+            }
+        } else {
+            self.repaint(expand_rect(region, 2));
+        }
     }
 
     /// 草稿对象当前占据的像素区域。
